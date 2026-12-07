@@ -8,54 +8,62 @@ SCORE_TO_LABEL = {
 
 
 def classify_wind(wind_mph):
-    if wind_mph >= 55:
+    wind = 0.0 if wind_mph is None else float(wind_mph)
+    if wind >= 55:
         return 5
-    if wind_mph >= 45:
+    if wind >= 45:
         return 4
-    if wind_mph >= 35:
+    if wind >= 35:
         return 3
-    if wind_mph >= 25:
+    if wind >= 25:
         return 2
     return 1
 
 
 def classify_rain(rain_in_hr):
-    if rain_in_hr > 1.00:
+    rain = 0.0 if rain_in_hr is None else float(rain_in_hr)
+    if rain > 1.00:
         return 5
-    if 0.50 < rain_in_hr <= 1.00:
+    if 0.50 < rain <= 1.00:
         return 4
-    if 0.25 < rain_in_hr <= 0.50:
+    if 0.25 < rain <= 0.50:
         return 3
-    if 0.10 <= rain_in_hr <= 0.25:
+    if 0.10 <= rain <= 0.25:
         return 2
     return 1
 
 
 def classify_snow(snow_in_hr):
-    if snow_in_hr > 3.0:
+    snow = 0.0 if snow_in_hr is None else float(snow_in_hr)
+    if snow > 3.0:
         return 5
-    if 2.0 < snow_in_hr <= 3.0:
+    if 2.0 < snow <= 3.0:
         return 4
-    if 1.0 < snow_in_hr <= 2.0:
+    if 1.0 < snow <= 2.0:
         return 3
-    if 0.5 <= snow_in_hr <= 1.0:
+    if 0.5 <= snow <= 1.0:
         return 2
     return 1
 
 
 def calculate_checkpoint_risk(wind_mph, rain_in_hr, snow_in_hr, load_weight_lb):
+    wind = 0.0 if wind_mph is None else float(wind_mph)
+    rain = 0.0 if rain_in_hr is None else float(rain_in_hr)
+    snow = 0.0 if snow_in_hr is None else float(snow_in_hr)
+    weight = 0.0 if load_weight_lb is None else float(load_weight_lb)
+
     score = max(
-        classify_wind(wind_mph),
-        classify_rain(rain_in_hr),
-        classify_snow(snow_in_hr),
+        classify_wind(wind),
+        classify_rain(rain),
+        classify_snow(snow),
     )
 
     # Load rules
-    if wind_mph >= 55:
+    if wind >= 55:
         score = 5  # No Travel for any load
-    elif 45 <= wind_mph < 55 and load_weight_lb > 30000:
+    elif 45 <= wind < 55 and weight > 30000:
         score = max(score, 5)  # No Travel
-    elif 35 <= wind_mph < 45 and load_weight_lb > 40000:
+    elif 35 <= wind < 45 and weight > 40000:
         score = max(score, 4)  # Severe
 
     return {

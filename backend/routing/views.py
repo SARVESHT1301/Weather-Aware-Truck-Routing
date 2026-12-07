@@ -118,9 +118,9 @@ def analyze_routes(request):
         )
     except ValueError as exc:
         return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
-    except Exception:
+    except Exception as exc:
         logger.exception("Unhandled error evaluating truck routes")
         return Response(
-            {"error": "Unable to calculate routes right now. Please try again."},
+            {"error": f"Route calculation error ({type(exc).__name__}): {exc}"},
             status=status.HTTP_503_SERVICE_UNAVAILABLE,
         )

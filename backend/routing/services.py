@@ -127,7 +127,6 @@ def _build_fallback_routes(origin_coords, dest_coords):
     straight_miles = max(_haversine_miles(lat1, lon1, lat2, lon2), 5.0)
     dlat = lat2 - lat1
     dlon = lon2 - lon1
-    # Perpendicular unit-ish vector in degree space
     norm = math.hypot(dlat, dlon) or 1.0
     perp_lat = -dlon / norm
     perp_lon = dlat / norm
@@ -377,7 +376,7 @@ def attach_weather_to_checkpoints(checkpoints, load_weight_lb, route_idx=0, simu
     total_cps = len(checkpoints)
 
     for i, cp in enumerate(checkpoints):
-        wind, rain, snow = None, None, None
+        wind, rain, snow = 0.0, 0.0, 0.0
 
         if simulate_storm:
             if 0.3 * total_cps <= i <= 0.7 * total_cps:
@@ -403,14 +402,14 @@ def attach_weather_to_checkpoints(checkpoints, load_weight_lb, route_idx=0, simu
                     rain = round(r_arr[idx] or 0.0, 2) if idx < len(r_arr) else 0.0
                     snow = round(s_arr[idx] or 0.0, 2) if idx < len(s_arr) else 0.0
             except Exception:
-                wind, rain, snow = None, None, None
+                wind, rain, snow = 0.0, 0.0, 0.0
 
         risk = calculate_checkpoint_risk(wind, rain, snow, load_weight_lb)
         cp_clean = {k: v for k, v in cp.items() if k != "eta_dt"}
         cp_clean.update({
-            "wind_mph": wind if wind is not None else 0.0,
-            "rain_in_hr": rain if rain is not None else 0.0,
-            "snow_in_hr": snow if snow is not None else 0.0,
+            "wind_mph": wind,
+            "rain_in_hr": rain,
+            "snow_in_hr": snow,
             **risk,
         })
         enriched.append(cp_clean)
