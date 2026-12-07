@@ -3,7 +3,15 @@ import axios from "axios";
 import RouteMap from "./RouteMap";
 import { Checkpoint, RouteAnalysisResponse, TruckRoute } from "./types";
 
-const API_URL = import.meta.env.VITE_API_URL || "http://localhost:8000/api/routes/";
+const RAW_API_URL =
+  import.meta.env.VITE_API_URL?.trim() ||
+  (import.meta.env.DEV
+    ? "http://localhost:8000/api/routes/"
+    : "https://weather-aware-truck-routing-api-u4uk.onrender.com/api/routes/");
+
+const API_URL = RAW_API_URL.endsWith("/api/routes/")
+  ? RAW_API_URL
+  : `${RAW_API_URL.replace(/\/+$/, "")}/api/routes/`;
 
 function getDefaultLocalDateTime(): string {
   const now = new Date();
@@ -137,20 +145,31 @@ export default function App() {
     setSelectedCheckpoint(null);
 
     try {
-      const { data } = await axios.post<RouteAnalysisResponse>(API_URL, {
-        origin,
-        destination,
-        origin_coords: originCoords,
-        destination_coords: destinationCoords,
-        departure_time: new Date(departureTime).toISOString(),
-        load_weight: Number(loadWeight),
-        interval_miles: Number(intervalMiles),
-        simulate_storm: simulateStorm,
-      }, { timeout: 90000 });
-      setRoutes(data.routes);
-      setHeatmapFrames(data.heatmap_frames);
+      const { data } = await axios.post<RouteAnalysisResponse>(
+        API_URL,
+        {
+          origin,
+          destination,
+          origin_coords: originCoords,
+          destination_coords: destinationCoords,
+          departure_time: new Date(departureTime).toISOString(),
+          load_weight: Number(loadWeight),
+          interval_miles: Number(intervalMiles),
+          simulate_storm: simulateStorm,
+        },
+        { timeout: 90000 }
+      );
+
+      const routeList = Array.isArray(data?.routes) ? data.routes : [];
+      if (!routeList.length) {
+        setError("No routes were returned by the server. Verify the backend API URL and try again.");
+        return;
+      }
+
+      setRoutes(routeList);
+      setHeatmapFrames(data.heatmap_frames ?? null);
       setIsSimulated(Boolean(data.simulated));
-      const best = data.routes.find((r) => r.recommended) || data.routes[0];
+      const best = routeList.find((r) => r.recommended) || routeList[0];
       setSelectedRouteId(best ? best.id : null);
     } catch (err: unknown) {
       if (axios.isAxiosError(err)) {
