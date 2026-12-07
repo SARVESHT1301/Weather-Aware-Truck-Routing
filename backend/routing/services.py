@@ -1,7 +1,7 @@
 import os
 import time
 from bisect import bisect_right
-from datetime import datetime, timedelta, timezone
+from datetime import timezone
 
 import requests
 from .geo_utils import sample_checkpoints
@@ -9,50 +9,106 @@ from .risk_engine import calculate_checkpoint_risk, rank_routes
 
 MAPBOX_TOKEN = os.getenv("MAPBOX_ACCESS_TOKEN", "").strip()
 OPEN_METEO_URL = "https://api.open-meteo.com/v1/forecast"
-REQUEST_HEADERS = {"User-Agent": "SpotterWeatherTruckRouting/1.0 (https://github.com/SARVESHT1301/Weather-Aware-Truck-Routing)"}
+REQUEST_HEADERS = {
+    "User-Agent": "SpotterWeatherTruckRouting/1.0 (https://github.com/SARVESHT1301/Weather-Aware-Truck-Routing)",
+    "Accept": "application/json",
+}
 
 OSRM_MIRRORS = [
     "https://router.project-osrm.org/route/v1/driving",
     "https://routing.openstreetmap.de/routed-car/route/v1/driving",
 ]
 
+# Simple in-memory cache to protect Render's shared IP from upstream rate limits
+_CACHE = {}
+_CACHE_TTL_SEC = 900  # 15 minutes
 
-def _get_with_retry(url, params=None, timeout=15, retries=2):
+
+def _cache_get(key):
+    entry = _CACHE.get(key)
+    if not entry:
+        return None
+    ts, val = entry
+    if time.time() - ts > _CACHE_TTL_SEC:
+        _CACHE.pop(key, None)
+        return None
+    return val
+
+
+def _cache_set(key, val):
+    if len(_CACHE) > 256:
+        _CACHE.clear()
+    _CACHE[key] = (time.time(), val)
+
+
+def _get_with_retry(url, params=None, timeout=12, retries=2):
     last_exc = None
     for attempt in range(retries + 1):
         try:
             resp = requests.get(url, params=params, headers=REQUEST_HEADERS, timeout=timeout)
-            if resp.status_code == 429 and attempt < retries:
-                time.sleep(0.8 * (attempt + 1))
+            if resp.status_code in (429, 502, 503, 504) and attempt < retries:
+                time.sleep(0.7 * (attempt + 1))
                 continue
             return resp
         except requests.RequestException as exc:
             last_exc = exc
             if attempt < retries:
-                time.sleep(0.6 * (attempt + 1))
+                time.sleep(0.5 * (attempt + 1))
     if last_exc:
         raise last_exc
     raise requests.RequestException("Upstream service request failed.")
 
 
 def geocode_place(query):
-    parts = [p.strip() for p in query.split(",")]
+    clean_query = query.strip()
+    parts = [p.strip() for p in clean_query.split(",")]
     if len(parts) == 2:
         try:
             return float(parts[0]), float(parts[1])
         except ValueError:
             pass
 
-    resp = _get_with_retry(
-        "https://nominatim.openstreetmap.org/search",
-        params={"q": query, "format": "json", "limit": 1},
-        timeout=10,
-    )
-    resp.raise_for_status()
-    results = resp.json()
-    if not results:
-        raise ValueError(f"Location not found: {query}")
-    return float(results[0]["lat"]), float(results[0]["lon"])
+    cache_key = ("geocode", clean_query.lower())
+    cached = _cache_get(cache_key)
+    if cached:
+        return cached
+
+    # Primary: Nominatim
+    try:
+        resp = _get_with_retry(
+            "https://nominatim.openstreetmap.org/search",
+            params={"q": clean_query, "format": "json", "limit": 1},
+            timeout=8,
+            retries=1,
+        )
+        if resp.ok:
+            results = resp.json()
+            if isinstance(results, list) and results:
+                coords = (float(results[0]["lat"]), float(results[0]["lon"]))
+                _cache_set(cache_key, coords)
+                return coords
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        pass
+
+    # Fallback: Photon geocoder (OpenStreetMap-based, resilient on cloud IPs)
+    try:
+        resp = _get_with_retry(
+            "https://photon.komoot.io/api/",
+            params={"q": clean_query, "limit": 1},
+            timeout=8,
+            retries=1,
+        )
+        if resp.ok:
+            features = resp.json().get("features", [])
+            if features:
+                lon, lat = features[0]["geometry"]["coordinates"]
+                coords = (float(lat), float(lon))
+                _cache_set(cache_key, coords)
+                return coords
+    except (requests.RequestException, ValueError, KeyError, TypeError, IndexError):
+        pass
+
+    raise ValueError(f"Location not found: {query}")
 
 
 def _fetch_mapbox_routes(origin_coords, dest_coords):
@@ -69,7 +125,7 @@ def _fetch_mapbox_routes(origin_coords, dest_coords):
             "annotations": "duration",
             "access_token": MAPBOX_TOKEN,
         },
-        timeout=15,
+        timeout=12,
     )
     if not resp.ok:
         raise ValueError("No drivable truck route found between these two locations.")
@@ -102,17 +158,22 @@ def _query_osrm_mirror(mirror_base, origin_coords, dest_coords):
             "alternatives": "3",
             "overview": "full",
             "geometries": "geojson",
-            "steps": "true",
+            "steps": "false",
             "annotations": "duration",
         },
-        timeout=15,
+        timeout=12,
         retries=1,
     )
     if resp.status_code == 400:
         raise ValueError("No drivable truck route found between Origin and Destination (check that both points are connected by road).")
     resp.raise_for_status()
 
-    osrm_routes = resp.json().get("routes", [])
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        raise requests.RequestException("Invalid JSON from routing server.") from exc
+
+    osrm_routes = payload.get("routes", [])
     if not osrm_routes:
         raise ValueError("No drivable route found between these locations.")
 
@@ -149,25 +210,27 @@ def _query_osrm_mirror(mirror_base, origin_coords, dest_coords):
                 params={
                     "overview": "full",
                     "geometries": "geojson",
-                    "steps": "true",
+                    "steps": "false",
                     "annotations": "duration",
                 },
-                timeout=12,
-                retries=1,
+                timeout=10,
+                retries=0,
             )
-            if via_resp.ok and via_resp.json().get("routes"):
-                r = via_resp.json()["routes"][0]
-                coords = [[pt[1], pt[0]] for pt in r["geometry"]["coordinates"]]
-                routes.append({
-                    "geometry": coords,
-                    "duration_sec": r["duration"],
-                    "segment_durations_sec": [
-                        duration
-                        for leg in r.get("legs", [])
-                        for duration in leg.get("annotation", {}).get("duration", [])
-                    ],
-                })
-        except requests.RequestException:
+            if via_resp.ok:
+                via_data = via_resp.json()
+                if via_data.get("routes"):
+                    r = via_data["routes"][0]
+                    coords = [[pt[1], pt[0]] for pt in r["geometry"]["coordinates"]]
+                    routes.append({
+                        "geometry": coords,
+                        "duration_sec": r["duration"],
+                        "segment_durations_sec": [
+                            duration
+                            for leg in r.get("legs", [])
+                            for duration in leg.get("annotation", {}).get("duration", [])
+                        ],
+                    })
+        except (requests.RequestException, ValueError, KeyError, TypeError):
             continue
 
     for idx, r in enumerate(routes[:3]):
@@ -177,17 +240,37 @@ def _query_osrm_mirror(mirror_base, origin_coords, dest_coords):
 
 
 def _fetch_osrm_alternatives(origin_coords, dest_coords):
+    cache_key = (
+        "routes",
+        round(origin_coords[0], 4),
+        round(origin_coords[1], 4),
+        round(dest_coords[0], 4),
+        round(dest_coords[1], 4),
+    )
+    cached = _cache_get(cache_key)
+    if cached:
+        return [
+            {
+                **r,
+                "geometry": [list(pt) for pt in r["geometry"]],
+                "segment_durations_sec": list(r.get("segment_durations_sec", [])),
+            }
+            for r in cached
+        ]
+
     last_exc = None
     for mirror in OSRM_MIRRORS:
         try:
-            return _query_osrm_mirror(mirror, origin_coords, dest_coords)
+            routes = _query_osrm_mirror(mirror, origin_coords, dest_coords)
+            _cache_set(cache_key, routes)
+            return routes
         except ValueError:
             raise
-        except requests.RequestException as exc:
+        except (requests.RequestException, KeyError, TypeError) as exc:
             last_exc = exc
             continue
     if last_exc:
-        raise last_exc
+        raise requests.RequestException("All routing mirrors are temporarily unavailable.") from last_exc
     raise requests.RequestException("All routing mirrors are unavailable.")
 
 
@@ -200,19 +283,28 @@ def fetch_three_routes(origin_coords, dest_coords):
 
 
 def _fetch_open_meteo(latitudes, longitudes, forecast_days):
+    rounded_lats = tuple(round(lat, 2) for lat in latitudes)
+    rounded_lons = tuple(round(lon, 2) for lon in longitudes)
+    cache_key = ("meteo", rounded_lats, rounded_lons, forecast_days)
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        return cached
+
     params = {
-        "latitude": ",".join(str(lat) for lat in latitudes),
-        "longitude": ",".join(str(lon) for lon in longitudes),
+        "latitude": ",".join(str(lat) for lat in rounded_lats),
+        "longitude": ",".join(str(lon) for lon in rounded_lons),
         "hourly": "wind_speed_10m,rain,snowfall",
         "wind_speed_unit": "mph",
         "precipitation_unit": "inch",
         "timezone": "UTC",
         "forecast_days": forecast_days,
     }
-    resp = _get_with_retry(OPEN_METEO_URL, params=params, timeout=15, retries=2)
+    resp = _get_with_retry(OPEN_METEO_URL, params=params, timeout=12, retries=2)
     resp.raise_for_status()
     raw = resp.json()
-    return raw if isinstance(raw, list) else [raw]
+    parsed = raw if isinstance(raw, list) else [raw]
+    _cache_set(cache_key, parsed)
+    return parsed
 
 
 def attach_weather_to_checkpoints(checkpoints, load_weight_lb, route_idx=0, simulate_storm=False):
@@ -227,7 +319,7 @@ def attach_weather_to_checkpoints(checkpoints, load_weight_lb, route_idx=0, simu
                 [cp["lon"] for cp in checkpoints],
                 forecast_days=5,
             )
-        except requests.RequestException:
+        except Exception:
             weather_list = None
 
     enriched = []
@@ -246,15 +338,18 @@ def attach_weather_to_checkpoints(checkpoints, load_weight_lb, route_idx=0, simu
                     wind, rain, snow = 22.0, 0.08, 0.0
             else:
                 wind, rain, snow = 14.0, 0.0, 0.0
-        elif weather_list and i < len(weather_list) and "hourly" in weather_list[i]:
-            hourly = weather_list[i]["hourly"]
-            times = hourly["time"]
-            target_str = cp["eta_dt"].astimezone(timezone.utc).strftime("%Y-%m-%dT%H:00")
-            idx = bisect_right(times, target_str) - 1
-            if 0 <= idx < len(times) and target_str <= times[-1]:
-                wind = round(hourly["wind_speed_10m"][idx] or 0.0, 1)
-                rain = round(hourly["rain"][idx] or 0.0, 2)
-                snow = round(hourly["snowfall"][idx] or 0.0, 2)
+        elif weather_list and i < len(weather_list) and isinstance(weather_list[i], dict) and "hourly" in weather_list[i]:
+            try:
+                hourly = weather_list[i]["hourly"]
+                times = hourly.get("time", [])
+                target_str = cp["eta_dt"].astimezone(timezone.utc).strftime("%Y-%m-%dT%H:00")
+                idx = bisect_right(times, target_str) - 1
+                if 0 <= idx < len(times) and target_str <= times[-1]:
+                    wind = round((hourly.get("wind_speed_10m") or [0.0])[idx] or 0.0, 1)
+                    rain = round((hourly.get("rain") or [0.0])[idx] or 0.0, 2)
+                    snow = round((hourly.get("snowfall") or [0.0])[idx] or 0.0, 2)
+            except (IndexError, KeyError, TypeError, ValueError):
+                wind, rain, snow = None, None, None
 
         risk = calculate_checkpoint_risk(wind, rain, snow, load_weight_lb)
         cp_clean = {k: v for k, v in cp.items() if k != "eta_dt"}
@@ -271,6 +366,9 @@ def attach_weather_to_checkpoints(checkpoints, load_weight_lb, route_idx=0, simu
 
 def generate_corridor_heatmap(routes, load_weight_lb, simulate_storm=False):
     all_pts = [pt for r in routes for pt in r["geometry"]]
+    if not all_pts:
+        return {str(hour): [] for hour in range(49)}
+
     lats = [p[0] for p in all_pts]
     lons = [p[1] for p in all_pts]
 
@@ -280,7 +378,7 @@ def generate_corridor_heatmap(routes, load_weight_lb, simulate_storm=False):
     center_lon = (min_lon + max_lon) / 2.0
 
     grid = []
-    steps = 7
+    steps = 4  # 16 grid points keeps Open-Meteo URL short and avoids rate limits
     for i in range(steps):
         for j in range(steps):
             grid.append((
@@ -296,7 +394,7 @@ def generate_corridor_heatmap(routes, load_weight_lb, simulate_storm=False):
                 [p[1] for p in grid],
                 forecast_days=3,
             )
-        except requests.RequestException:
+        except Exception:
             results = None
 
     heatmap_frames = {}
@@ -304,12 +402,18 @@ def generate_corridor_heatmap(routes, load_weight_lb, simulate_storm=False):
         frame = []
         for idx, (glat, glon) in enumerate(grid):
             wind, rain, snow = 12.0, 0.0, 0.0
-            if results and idx < len(results) and "hourly" in results[idx]:
-                h = results[idx]["hourly"]
-                if hour < len(h["wind_speed_10m"]):
-                    wind = h["wind_speed_10m"][hour] or 0.0
-                    rain = h["rain"][hour] or 0.0
-                    snow = h["snowfall"][hour] or 0.0
+            if results and idx < len(results) and isinstance(results[idx], dict) and "hourly" in results[idx]:
+                try:
+                    h = results[idx]["hourly"]
+                    w_arr = h.get("wind_speed_10m", [])
+                    r_arr = h.get("rain", [])
+                    s_arr = h.get("snowfall", [])
+                    if hour < len(w_arr):
+                        wind = w_arr[hour] or 0.0
+                        rain = r_arr[hour] if hour < len(r_arr) and r_arr[hour] is not None else 0.0
+                        snow = s_arr[hour] if hour < len(s_arr) and s_arr[hour] is not None else 0.0
+                except (IndexError, KeyError, TypeError):
+                    pass
 
             if simulate_storm:
                 storm_lon = center_lon - 1.5 + (hour * 0.08)

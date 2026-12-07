@@ -1,4 +1,5 @@
 from datetime import datetime
+import logging
 import math
 import requests
 from django.utils import timezone
@@ -6,6 +7,8 @@ from rest_framework.decorators import api_view
 from rest_framework.response import Response
 from rest_framework import status
 from .services import evaluate_truck_routes
+
+logger = logging.getLogger(__name__)
 
 
 @api_view(["POST"])
@@ -115,3 +118,9 @@ def analyze_routes(request):
         )
     except ValueError as exc:
         return Response({"error": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+    except Exception:
+        logger.exception("Unhandled error evaluating truck routes")
+        return Response(
+            {"error": "Unable to calculate routes right now. Please try again."},
+            status=status.HTTP_503_SERVICE_UNAVAILABLE,
+        )
